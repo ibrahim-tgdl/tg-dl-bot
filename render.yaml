@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: tg-dl-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: RATE_MAX
+        value: "12"
