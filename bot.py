@@ -284,6 +284,10 @@ async def _selftest(request):
         return web.Response(status=404, text="not found")
     url = request.query.get("url", "").strip()
     kind = request.query.get("kind", "video")
+    if request.query.get("clients"):
+        res = await asyncio.to_thread(downloader.try_clients, url,
+                                      COOKIES_PATH if os.path.exists(COOKIES_PATH) else None)
+        return web.json_response({"clients": res})
     if not url:
         return web.json_response({"error": "url required"})
     t0 = time.time()

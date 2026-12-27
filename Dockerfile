@@ -17,10 +17,20 @@ RUN curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x8
     && rm /tmp/deno.zip \
     && deno --version
 
+# Cloudflare WARP (free, no card) as a SOCKS5 proxy for yt-dlp: YouTube blocks
+# datacenter IPs, and WARP egress gets through.
+RUN curl -sL -o /usr/local/bin/wgcf "https://github.com/ViRb3/wgcf/releases/latest/download/$(curl -s https://api.github.com/repos/ViRb3/wgcf/releases/latest | grep -o 'wgcf_[0-9.]*_linux_amd64' | head -1)" \
+    && chmod +x /usr/local/bin/wgcf \
+    && curl -sL -o /tmp/wireproxy.tgz "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz" \
+    && tar xzf /tmp/wireproxy.tgz -C /usr/local/bin wireproxy \
+    && chmod +x /usr/local/bin/wireproxy \
+    && rm -f /tmp/wireproxy.tgz \
+    && /usr/local/bin/wireproxy --version
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY . .
 
 EXPOSE 8080
-CMD ["python", "bot.py"]
+CMD ["/app/entrypoint.sh"]

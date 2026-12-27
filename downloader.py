@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import shutil
 import subprocess
 import uuid
@@ -187,6 +188,46 @@ def _detect_kind(info: dict) -> str:
     if not has_video and has_audio:
         return "audio"
     return "video"
+
+
+CLIENT_VARIANTS = [
+    "youtube:player_client=tv",
+    "youtube:player_client=tv_embedded",
+    "youtube:player_client=android_vr",
+    "youtube:player_client=android",
+    "youtube:player_client=ios",
+    "youtube:player_client=mweb",
+    "youtube:player_client=web_embedded",
+    "youtube:player_client=web_safari",
+    "youtube:player_client=web_creator",
+    "youtube:player_skip=webpage,configs",
+]
+
+
+def try_clients(url: str, cookiefile: Optional[str] = None) -> list:
+    """Diagnostic: which yt-dlp YouTube clients get through from this host."""
+    out = []
+    for v in CLIENT_VARIANTS:
+        opts = dict(BASE)
+        opts.update({"skip_download": True, "extractor_args": {},
+                     "extractor_retries": 0, "retries": 0})
+        k, _, val = v.partition(":")
+        key, _, value = val.partition("=")
+        opts["extractor_args"] = {k: {key: [value]}}
+        if cookiefile and os.path.exists(cookiefile):
+            opts["cookiefile"] = cookiefile
+        t0 = time.time()
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            fmts = len(info.get("formats") or [])
+            out.append({"variant": v, "ok": True, "formats": fmts,
+                        "seconds": round(time.time() - t0, 1)})
+        except Exception as e:
+            msg = str(e).split("\n")[0][:120]
+            out.append({"variant": v, "ok": False, "error": msg,
+                        "seconds": round(time.time() - t0, 1)})
+    return out
 
 
 def _oembed(url: str) -> Optional[dict]:
