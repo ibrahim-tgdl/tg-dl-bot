@@ -90,6 +90,26 @@ def _rate_ok(uid: int) -> bool:
     return True
 
 
+async def _download_with_retry(url: str, kind: str, tmp: str, on_progress=None):
+    """Try the download; if YouTube blocks the WARP IP, rotate it and retry."""
+    last = None
+    for attempt in range(3):
+        try:
+            return await asyncio.to_thread(
+                downloader.download, url, kind, tmp,
+                COOKIES_PATH if os.path.exists(COOKIES_PATH) else None, PROXY_URL, on_progress,
+            )
+        except downloader.DownloadError as e:
+            last = e
+            if "بوت" not in str(e) or attempt == 2:
+                raise
+            log.info("bot check hit, rotating WARP (attempt %s)", attempt + 1)
+            ok = await asyncio.to_thread(rotate_warp)
+            if not ok:
+                raise
+    raise last
+
+
 async def _run_download(chat_id: int, job: dict, kind: str, status: Message) -> None:
     tmp = os.path.join(WORK_ROOT, uuid.uuid4().hex[:10])
     prog = {"done": 0, "total": 0, "stage": "بنجهز التنزيل"}
@@ -113,10 +133,7 @@ async def _run_download(chat_id: int, job: dict, kind: str, status: Message) -> 
     task = asyncio.create_task(ticker())
     try:
         async with SEM:
-            result = await asyncio.to_thread(
-                downloader.download, job["url"], kind, tmp,
-                COOKIES_PATH if os.path.exists(COOKIES_PATH) else None, PROXY_URL, on_progress,
-            )
+            result = await _download_with_retry(job["url"], kind, tmp, on_progress)
         task.cancel()
         try:
             await status.edit_text("⬆️ بيرفع الملف…")
@@ -304,10 +321,7 @@ async def _selftest(request):
             return web.json_response({"stage": "probe", "error": str(e)[:300],
                                       "seconds": round(time.time() - t0, 1)})
         try:
-            job = await asyncio.to_thread(
-                downloader.download, url, kind, tmp,
-                COOKIES_PATH if os.path.exists(COOKIES_PATH) else None, PROXY_URL, None,
-            )
+            job = await _download_with_retry(url, kind, tmp)
         except Exception as e:
             return web.json_response({"stage": "download", "title": info.title,
                                       "error": str(e)[:300], "seconds": round(time.time() - t0, 1)})
@@ -318,6 +332,43 @@ async def _selftest(request):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+WGCF_URL_API = "https://api.github.com/repos/ViRb3/wgcf/releases/latest"
+WIREPROXY_TGZ = "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz"
+
+
+def _ensure_warp_bins() -> bool:
+    """Fetch wgcf + wireproxy into /tmp on first boot (keeps the image small)."""
+    import json
+    import re as _re
+    import tarfile
+    import urllib.request
+    wgcf = os.path.join(WARP_DIR, "wgcf")
+    wp = os.path.join(WARP_DIR, "wireproxy")
+    try:
+        if not os.path.exists(wgcf):
+            req = urllib.request.Request(WGCF_URL_API, headers={"User-Agent": "curl/8"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                rel = json.loads(r.read().decode())
+            url = next(a["browser_download_url"] for a in rel.get("assets", [])
+                       if _re.search(r"linux_amd64$", a["name"]))
+            urllib.request.urlretrieve(url, wgcf)
+            os.chmod(wgcf, 0o755)
+            log.info("downloaded wgcf")
+        if not os.path.exists(wp):
+            tgz = os.path.join(WARP_DIR, "wireproxy.tgz")
+            urllib.request.urlretrieve(WIREPROXY_TGZ, tgz)
+            with tarfile.open(tgz) as tf:
+                member = next(m for m in tf.getmembers() if m.name.endswith("wireproxy"))
+                member.name = "wireproxy"
+                tf.extract(member, WARP_DIR)
+            os.chmod(wp, 0o755)
+            log.info("downloaded wireproxy")
+    except Exception as e:
+        log.warning("warp binaries unavailable: %s", e)
+        return False
+    return os.path.exists(wgcf) and os.path.exists(wp)
+
+
 def start_warp() -> str | None:
     """Bring up Cloudflare WARP as a local SOCKS5 proxy (free, no card)."""
     global PROXY_URL
@@ -325,14 +376,18 @@ def start_warp() -> str | None:
         log.info("WARP disabled")
         return PROXY_URL
     os.makedirs(WARP_DIR, exist_ok=True)
+    if not _ensure_warp_bins():
+        return PROXY_URL
+    wgcf_bin = os.path.join(WARP_DIR, "wgcf")
+    wp_bin = os.path.join(WARP_DIR, "wireproxy")
     acct = os.path.join(WARP_DIR, "wgcf-account.toml")
     conf = os.path.join(WARP_DIR, "wgcf-profile.conf")
     try:
         if not os.path.exists(acct):
-            r = subprocess.run(["/usr/local/bin/wgcf", "register", "--accept-tos"],
+            r = subprocess.run([wgcf_bin, "register", "--accept-tos"],
                                cwd=WARP_DIR, capture_output=True, timeout=90)
             log.info("wgcf register rc=%s %s", r.returncode, r.stdout[-200:])
-        r = subprocess.run(["/usr/local/bin/wgcf", "generate", "-p", conf],
+        r = subprocess.run([wgcf_bin, "generate", "-p", conf],
                            cwd=WARP_DIR, capture_output=True, timeout=90)
         log.info("wgcf generate rc=%s", r.returncode)
     except Exception as e:
@@ -350,9 +405,10 @@ def start_warp() -> str | None:
         log.warning("warp conf edit failed: %s", e)
         return PROXY_URL
     try:
-        subprocess.Popen(["/usr/local/bin/wireproxy", "-c", conf],
-                         stdout=open(os.path.join(WARP_DIR, "wireproxy.log"), "wb"),
-                         stderr=subprocess.STDOUT)
+        global _WARP_PROC
+        _WARP_PROC = subprocess.Popen([wp_bin, "-c", conf],
+                                      stdout=open(os.path.join(WARP_DIR, "wireproxy.log"), "wb"),
+                                      stderr=subprocess.STDOUT)
     except Exception as e:
         log.warning("wireproxy start failed: %s", e)
         return PROXY_URL
@@ -371,12 +427,39 @@ def start_warp() -> str | None:
     return PROXY_URL
 
 
+_WARP_PROC = None
+
+
+def rotate_warp() -> bool:
+    """Kill the current WARP tunnel and register a fresh one (new egress IP)."""
+    global PROXY_URL, _WARP_PROC
+    if not PROXY_URL:
+        return False
+    try:
+        if _WARP_PROC is not None:
+            _WARP_PROC.terminate()
+            try:
+                _WARP_PROC.wait(timeout=10)
+            except Exception:
+                _WARP_PROC.kill()
+        for f in ("wgcf-account.toml", "wgcf-profile.conf"):
+            try:
+                os.remove(os.path.join(WARP_DIR, f))
+            except OSError:
+                pass
+        PROXY_URL = None
+        return bool(start_warp())
+    except Exception as e:
+        log.warning("warp rotate failed: %s", e)
+        return False
+
+
 async def main():
-    start_warp()
-    log.info("proxy in use: %s", PROXY_URL)
+    log.info("starting; proxy=%s", PROXY_URL)
     if not BASE_URL:
         log.info("no WEBHOOK_BASE_URL -> long polling")
         await bot.delete_webhook(drop_pending_updates=True)
+        asyncio.create_task(asyncio.to_thread(start_warp))
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
         return
 
@@ -404,6 +487,7 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
     log.info("listening on %s", PORT)
+    asyncio.create_task(asyncio.to_thread(start_warp))
     await asyncio.Event().wait()
 
 
