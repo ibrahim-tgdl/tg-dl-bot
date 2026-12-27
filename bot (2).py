@@ -93,7 +93,8 @@ def _rate_ok(uid: int) -> bool:
 async def _download_with_retry(url: str, kind: str, tmp: str, on_progress=None):
     """Try the download; if YouTube blocks the WARP IP, rotate it and retry."""
     last = None
-    for attempt in range(3):
+    tries = 6
+    for attempt in range(tries):
         try:
             return await asyncio.to_thread(
                 downloader.download, url, kind, tmp,
@@ -101,12 +102,11 @@ async def _download_with_retry(url: str, kind: str, tmp: str, on_progress=None):
             )
         except downloader.DownloadError as e:
             last = e
-            if "بوت" not in str(e) or attempt == 2:
+            if "يوتيوب" not in str(e) or attempt == tries - 1:
                 raise
-            log.info("bot check hit, rotating WARP (attempt %s)", attempt + 1)
-            ok = await asyncio.to_thread(rotate_warp)
-            if not ok:
-                raise
+            log.info("bot check hit, reconnecting WARP (%s/%s)", attempt + 1, tries - 1)
+            if not await asyncio.to_thread(rotate_warp):
+                log.info("rotation did not reach a working egress")
     raise last
 
 
@@ -334,6 +334,10 @@ async def _selftest(request):
 
 WGCF_URL_API = "https://api.github.com/repos/ViRb3/wgcf/releases/latest"
 WIREPROXY_TGZ = "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz"
+TEST_VIDEO = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+_WARP_PROC = None
+_WARP_ROTATIONS = 0
+_WARP_CONF = os.path.join(WARP_DIR, "wgcf-profile.conf")
 
 
 def _ensure_warp_bins() -> bool:
@@ -369,8 +373,92 @@ def _ensure_warp_bins() -> bool:
     return os.path.exists(wgcf) and os.path.exists(wp)
 
 
-def start_warp() -> str | None:
-    """Bring up Cloudflare WARP as a local SOCKS5 proxy (free, no card)."""
+def _kill_wireproxy() -> None:
+    global _WARP_PROC
+    if _WARP_PROC is not None:
+        try:
+            _WARP_PROC.terminate()
+            _WARP_PROC.wait(timeout=8)
+        except Exception:
+            try:
+                _WARP_PROC.kill()
+            except Exception:
+                pass
+        _WARP_PROC = None
+
+
+def _start_wireproxy() -> bool:
+    """Start wireproxy on the existing profile; each start gets a fresh WARP IP."""
+    global _WARP_PROC, PROXY_URL
+    wp = os.path.join(WARP_DIR, "wireproxy")
+    _kill_wireproxy()
+    try:
+        _WARP_PROC = subprocess.Popen(
+            [wp, "-c", _WARP_CONF],
+            stdout=open(os.path.join(WARP_DIR, "wireproxy.log"), "wb"),
+            stderr=subprocess.STDOUT)
+    except Exception as e:
+        log.warning("wireproxy start failed: %s", e)
+        return False
+    time.sleep(4)
+    try:
+        r = subprocess.run(["curl", "-s", "-m", "8", "--socks5-hostname",
+                            "127.0.0.1:25344", "https://www.cloudflare.com/cdn-cgi/trace"],
+                           capture_output=True, timeout=15)
+        if b"ip=" in r.stdout:
+            PROXY_URL = "socks5h://127.0.0.1:25344"
+            ip = [l for l in r.stdout.decode("utf-8", "ignore").split("\n") if l.startswith("ip=")]
+            log.info("WARP up %s", ip[0] if ip else "")
+            return True
+    except Exception as e:
+        log.warning("WARP probe error: %s", e)
+    return False
+
+
+def _yt_ok() -> bool:
+    """Does YouTube extraction work through the current WARP egress?"""
+    if not PROXY_URL:
+        return False
+    try:
+        import yt_dlp
+        opts = dict(downloader.BASE)
+        opts.update({"skip_download": True, "proxy": PROXY_URL, "quiet": True,
+                     "extractor_retries": 0, "retries": 0, "socket_timeout": 15})
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.extract_info(TEST_VIDEO, download=False)
+        return True
+    except Exception as e:
+        log.info("youtube check failed: %s", str(e).split("\n")[0][:100])
+        return False
+
+
+def _register_warp() -> bool:
+    wgcf = os.path.join(WARP_DIR, "wgcf")
+    acct = os.path.join(WARP_DIR, "wgcf-account.toml")
+    try:
+        if os.path.exists(acct):
+            os.remove(acct)
+        subprocess.run([wgcf, "register", "--accept-tos"], cwd=WARP_DIR,
+                       capture_output=True, timeout=60)
+        subprocess.run([wgcf, "generate", "-p", _WARP_CONF], cwd=WARP_DIR,
+                       capture_output=True, timeout=60)
+    except Exception as e:
+        log.warning("wgcf failed: %s", e)
+        return False
+    if not os.path.exists(_WARP_CONF):
+        return False
+    try:
+        txt = open(_WARP_CONF, encoding="utf-8").read()
+        if "[Socks5]" not in txt:
+            with open(_WARP_CONF, "a", encoding="utf-8") as fh:
+                fh.write("\n[Socks5]\nBindAddress = 127.0.0.1:25344\n")
+    except Exception:
+        return False
+    return True
+
+
+def start_warp(attempts: int = 8) -> str | None:
+    """Bring up WARP and keep reconnecting until YouTube accepts the egress IP."""
     global PROXY_URL
     if os.environ.get("WARP_DISABLE"):
         log.info("WARP disabled")
@@ -378,80 +466,33 @@ def start_warp() -> str | None:
     os.makedirs(WARP_DIR, exist_ok=True)
     if not _ensure_warp_bins():
         return PROXY_URL
-    wgcf_bin = os.path.join(WARP_DIR, "wgcf")
-    wp_bin = os.path.join(WARP_DIR, "wireproxy")
-    acct = os.path.join(WARP_DIR, "wgcf-account.toml")
-    conf = os.path.join(WARP_DIR, "wgcf-profile.conf")
-    try:
-        if not os.path.exists(acct):
-            r = subprocess.run([wgcf_bin, "register", "--accept-tos"],
-                               cwd=WARP_DIR, capture_output=True, timeout=90)
-            log.info("wgcf register rc=%s %s", r.returncode, r.stdout[-200:])
-        r = subprocess.run([wgcf_bin, "generate", "-p", conf],
-                           cwd=WARP_DIR, capture_output=True, timeout=90)
-        log.info("wgcf generate rc=%s", r.returncode)
-    except Exception as e:
-        log.warning("wgcf failed: %s", e)
+    if not os.path.exists(_WARP_CONF) and not _register_warp():
         return PROXY_URL
-    if not os.path.exists(conf):
-        log.warning("no warp profile")
-        return PROXY_URL
-    try:
-        txt = open(conf, encoding="utf-8").read()
-        if "[Socks5]" not in txt:
-            with open(conf, "a", encoding="utf-8") as fh:
-                fh.write("\n[Socks5]\nBindAddress = 127.0.0.1:25344\n")
-    except Exception as e:
-        log.warning("warp conf edit failed: %s", e)
-        return PROXY_URL
-    try:
-        global _WARP_PROC
-        _WARP_PROC = subprocess.Popen([wp_bin, "-c", conf],
-                                      stdout=open(os.path.join(WARP_DIR, "wireproxy.log"), "wb"),
-                                      stderr=subprocess.STDOUT)
-    except Exception as e:
-        log.warning("wireproxy start failed: %s", e)
-        return PROXY_URL
-    time.sleep(7)
-    try:
-        r = subprocess.run(["curl", "-s", "-m", "10", "--socks5-hostname",
-                            "127.0.0.1:25344", "https://www.cloudflare.com/cdn-cgi/trace"],
-                           capture_output=True, timeout=20)
-        if b"ip=" in r.stdout:
-            PROXY_URL = "socks5h://127.0.0.1:25344"
-            log.info("WARP proxy up")
-        else:
-            log.warning("WARP probe failed: %s", r.stdout[-200:])
-    except Exception as e:
-        log.warning("WARP probe error: %s", e)
+    for i in range(attempts):
+        if not _start_wireproxy():
+            if i % 2 == 1:
+                _register_warp()
+            continue
+        if _yt_ok():
+            log.info("WARP egress accepted by YouTube (try %s)", i + 1)
+            return PROXY_URL
+        if i % 3 == 2:
+            _register_warp()
+    log.warning("no WARP egress accepted after %s tries", attempts)
     return PROXY_URL
 
 
-_WARP_PROC = None
-
-
 def rotate_warp() -> bool:
-    """Kill the current WARP tunnel and register a fresh one (new egress IP)."""
-    global PROXY_URL, _WARP_PROC
+    """Fast retry: reconnect WARP for a new egress IP, re-register every other time."""
+    global PROXY_URL, _WARP_ROTATIONS
     if not PROXY_URL:
         return False
-    try:
-        if _WARP_PROC is not None:
-            _WARP_PROC.terminate()
-            try:
-                _WARP_PROC.wait(timeout=10)
-            except Exception:
-                _WARP_PROC.kill()
-        for f in ("wgcf-account.toml", "wgcf-profile.conf"):
-            try:
-                os.remove(os.path.join(WARP_DIR, f))
-            except OSError:
-                pass
-        PROXY_URL = None
-        return bool(start_warp())
-    except Exception as e:
-        log.warning("warp rotate failed: %s", e)
+    _WARP_ROTATIONS += 1
+    if _WARP_ROTATIONS % 3 == 0:
+        _register_warp()
+    if not _start_wireproxy():
         return False
+    return _yt_ok()
 
 
 async def main():
@@ -475,13 +516,23 @@ async def main():
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=path)
     setup_application(app, dp, bot=bot)
 
-    await bot.set_webhook(
-        url=f"{BASE_URL}{path}",
-        secret_token=secret,
-        drop_pending_updates=True,
-        allowed_updates=["message", "callback_query"],
-    )
-    log.info("webhook set to %s%s", BASE_URL, path)
+    async def _set_webhook():
+        for attempt in range(6):
+            try:
+                await bot.set_webhook(
+                    url=f"{BASE_URL}{path}",
+                    secret_token=secret,
+                    drop_pending_updates=True,
+                    allowed_updates=["message", "callback_query"],
+                )
+                log.info("webhook set to %s%s", BASE_URL, path)
+                return True
+            except Exception as e:
+                log.warning("set_webhook attempt %s failed: %s", attempt + 1, e)
+                await asyncio.sleep(5 * (attempt + 1))
+        return False
+
+    asyncio.create_task(_set_webhook())
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
