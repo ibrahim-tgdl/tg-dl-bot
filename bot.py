@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import shutil
+import subprocess
 import time
 import uuid
 from collections import defaultdict, deque
@@ -35,6 +36,7 @@ BASE_URL = (os.environ.get("WEBHOOK_BASE_URL") or os.environ.get("RENDER_EXTERNA
 PORT = int(os.environ.get("PORT", "8080"))
 COOKIES_PATH = os.environ.get("COOKIES_FILE") or "/tmp/cookies.txt"
 PROXY_URL = os.environ.get("PROXY_URL") or None
+WARP_DIR = "/tmp/warp"
 ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 WORK_ROOT = os.environ.get("WORK_ROOT", "/tmp/tgdl")
 RATE_MAX = int(os.environ.get("RATE_MAX", "12"))
@@ -316,10 +318,106 @@ async def _selftest(request):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+WGCF_URL_API = "https://api.github.com/repos/ViRb3/wgcf/releases/latest"
+WIREPROXY_TGZ = "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz"
+
+
+def _ensure_warp_bins() -> bool:
+    """Fetch wgcf + wireproxy into /tmp on first boot (keeps the image small)."""
+    import json
+    import re as _re
+    import tarfile
+    import urllib.request
+    wgcf = os.path.join(WARP_DIR, "wgcf")
+    wp = os.path.join(WARP_DIR, "wireproxy")
+    try:
+        if not os.path.exists(wgcf):
+            req = urllib.request.Request(WGCF_URL_API, headers={"User-Agent": "curl/8"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                rel = json.loads(r.read().decode())
+            url = next(a["browser_download_url"] for a in rel.get("assets", [])
+                       if _re.search(r"linux_amd64$", a["name"]))
+            urllib.request.urlretrieve(url, wgcf)
+            os.chmod(wgcf, 0o755)
+            log.info("downloaded wgcf")
+        if not os.path.exists(wp):
+            tgz = os.path.join(WARP_DIR, "wireproxy.tgz")
+            urllib.request.urlretrieve(WIREPROXY_TGZ, tgz)
+            with tarfile.open(tgz) as tf:
+                member = next(m for m in tf.getmembers() if m.name.endswith("wireproxy"))
+                member.name = "wireproxy"
+                tf.extract(member, WARP_DIR)
+            os.chmod(wp, 0o755)
+            log.info("downloaded wireproxy")
+    except Exception as e:
+        log.warning("warp binaries unavailable: %s", e)
+        return False
+    return os.path.exists(wgcf) and os.path.exists(wp)
+
+
+def start_warp() -> str | None:
+    """Bring up Cloudflare WARP as a local SOCKS5 proxy (free, no card)."""
+    global PROXY_URL
+    if os.environ.get("WARP_DISABLE"):
+        log.info("WARP disabled")
+        return PROXY_URL
+    os.makedirs(WARP_DIR, exist_ok=True)
+    if not _ensure_warp_bins():
+        return PROXY_URL
+    wgcf_bin = os.path.join(WARP_DIR, "wgcf")
+    wp_bin = os.path.join(WARP_DIR, "wireproxy")
+    acct = os.path.join(WARP_DIR, "wgcf-account.toml")
+    conf = os.path.join(WARP_DIR, "wgcf-profile.conf")
+    try:
+        if not os.path.exists(acct):
+            r = subprocess.run([wgcf_bin, "register", "--accept-tos"],
+                               cwd=WARP_DIR, capture_output=True, timeout=90)
+            log.info("wgcf register rc=%s %s", r.returncode, r.stdout[-200:])
+        r = subprocess.run([wgcf_bin, "generate", "-p", conf],
+                           cwd=WARP_DIR, capture_output=True, timeout=90)
+        log.info("wgcf generate rc=%s", r.returncode)
+    except Exception as e:
+        log.warning("wgcf failed: %s", e)
+        return PROXY_URL
+    if not os.path.exists(conf):
+        log.warning("no warp profile")
+        return PROXY_URL
+    try:
+        txt = open(conf, encoding="utf-8").read()
+        if "[Socks5]" not in txt:
+            with open(conf, "a", encoding="utf-8") as fh:
+                fh.write("\n[Socks5]\nBindAddress = 127.0.0.1:25344\n")
+    except Exception as e:
+        log.warning("warp conf edit failed: %s", e)
+        return PROXY_URL
+    try:
+        subprocess.Popen([wp_bin, "-c", conf],
+                         stdout=open(os.path.join(WARP_DIR, "wireproxy.log"), "wb"),
+                         stderr=subprocess.STDOUT)
+    except Exception as e:
+        log.warning("wireproxy start failed: %s", e)
+        return PROXY_URL
+    time.sleep(7)
+    try:
+        r = subprocess.run(["curl", "-s", "-m", "10", "--socks5-hostname",
+                            "127.0.0.1:25344", "https://www.cloudflare.com/cdn-cgi/trace"],
+                           capture_output=True, timeout=20)
+        if b"ip=" in r.stdout:
+            PROXY_URL = "socks5h://127.0.0.1:25344"
+            log.info("WARP proxy up")
+        else:
+            log.warning("WARP probe failed: %s", r.stdout[-200:])
+    except Exception as e:
+        log.warning("WARP probe error: %s", e)
+    return PROXY_URL
+
+
 async def main():
+    log.info("starting; proxy=%s", PROXY_URL)
     if not BASE_URL:
         log.info("no WEBHOOK_BASE_URL -> long polling")
         await bot.delete_webhook(drop_pending_updates=True)
+        asyncio.create_task(asyncio.to_thread(start_warp))
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
         return
 
@@ -347,6 +445,7 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
     log.info("listening on %s", PORT)
+    asyncio.create_task(asyncio.to_thread(start_warp))
     await asyncio.Event().wait()
 
 
