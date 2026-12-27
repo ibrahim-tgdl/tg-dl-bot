@@ -248,8 +248,8 @@ def _friendly(err) -> str:
     msg = str(err)
     low = msg.lower()
     if "sign in to confirm" in low or "not a bot" in low:
-        return ("يوتيوب رافض السيرفر بتاع البوت (بيقول «تأكد إنك مش بوت»). "
-                "الحل: ابعت ملف الكوكيز بكلمة /cookies.")
+        return ("يوتيوب رفض الاتصال دلوقتي (حجب مؤقت من عندهم). "
+                "جرّب تاني بعد دقيقة، ولو فضل يرفض ابعت ملف cookies.txt بكلمة /cookies.")
     if "unsupported url" in low:
         return "اللينك ده مش مدعوم."
     if "private" in low:
