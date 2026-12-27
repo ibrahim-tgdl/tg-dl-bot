@@ -125,7 +125,7 @@ def _video_plans(info: dict, limit: int) -> list:
         if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none"):
             plans.append({"fmt": f["format_id"], "height": f.get("height") or 0, "est": _size(f)})
 
-    fits = [p for p in plans if p["est"] is not None and p["est"] <= limit]
+    fits = [p for p in plans if p["est"] is not None and p["est"] <= limit * 1.4]
     unknown = [p for p in plans if p["est"] is None]
     rest = [p for p in plans if p["est"] is not None and p["est"] > limit]
 
