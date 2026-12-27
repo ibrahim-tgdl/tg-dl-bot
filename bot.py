@@ -276,6 +276,42 @@ async def _health(request):
     return web.Response(text="ok")
 
 
+async def _selftest(request):
+    """Secret-gated diagnostic: run probe+download on this host and report JSON."""
+    from aiohttp import web
+    secret = hashlib.sha256(TOKEN.encode()).hexdigest()[:32]
+    if request.match_info.get("secret") != secret:
+        return web.Response(status=404, text="not found")
+    url = request.query.get("url", "").strip()
+    kind = request.query.get("kind", "video")
+    if not url:
+        return web.json_response({"error": "url required"})
+    t0 = time.time()
+    tmp = os.path.join(WORK_ROOT, "st-" + uuid.uuid4().hex[:6])
+    try:
+        try:
+            info = await asyncio.to_thread(
+                downloader.probe, url,
+                COOKIES_PATH if os.path.exists(COOKIES_PATH) else None, PROXY_URL,
+            )
+        except Exception as e:
+            return web.json_response({"stage": "probe", "error": str(e)[:300],
+                                      "seconds": round(time.time() - t0, 1)})
+        try:
+            job = await asyncio.to_thread(
+                downloader.download, url, kind, tmp,
+                COOKIES_PATH if os.path.exists(COOKIES_PATH) else None, PROXY_URL, None,
+            )
+        except Exception as e:
+            return web.json_response({"stage": "download", "title": info.title,
+                                      "error": str(e)[:300], "seconds": round(time.time() - t0, 1)})
+        return web.json_response({"stage": "ok", "title": info.title, "kind": job.kind,
+                                  "size_mb": round(job.size / 1048576, 1), "height": job.height,
+                                  "note": job.note, "seconds": round(time.time() - t0, 1)})
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def main():
     if not BASE_URL:
         log.info("no WEBHOOK_BASE_URL -> long polling")
@@ -291,6 +327,7 @@ async def main():
     app = web.Application()
     app.router.add_get("/", _health)
     app.router.add_get("/health", _health)
+    app.router.add_get("/st/{secret}", _selftest)
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=path)
     setup_application(app, dp, bot=bot)
 

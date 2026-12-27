@@ -13,6 +13,7 @@ import yt_dlp
 
 MAX_UPLOAD = 48 * 1024 * 1024  # Bot API caps bot uploads at 50 MB; keep headroom
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+YT_RE = re.compile(r"(youtube\.com|youtu\.be)", re.I)
 
 BASE = {
     "quiet": True,
@@ -92,7 +93,8 @@ def _best_audio(fmts: list) -> Optional[dict]:
 
 def _video_plans(info: dict, limit: int) -> list:
     """Candidate formats ordered best-first, filtered to what plausibly fits."""
-    fmts = info.get("formats") or []
+    fmts = [dict(f, duration=f.get("duration") or info.get("duration"))
+            for f in (info.get("formats") or [])]
     audio = _best_audio(fmts)
     a_size = _size(audio) if audio else 0
 
@@ -111,7 +113,8 @@ def _video_plans(info: dict, limit: int) -> list:
         v = by_h[h]
         vs = _size(v)
         est = None if vs is None else vs + (a_size or 0)
-        if audio and audio.get("format_id") != v.get("format_id"):
+        needs_audio = v.get("acodec") in (None, "none")
+        if needs_audio and audio and audio.get("format_id") != v.get("format_id"):
             fmt = f"{v['format_id']}+{audio['format_id']}"
         else:
             fmt = v["format_id"]
@@ -145,6 +148,11 @@ def probe(url: str, cookiefile: Optional[str] = None, proxy: Optional[str] = Non
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as e:
+        meta = _oembed(url) if YT_RE.search(url) else None
+        if meta:
+            return MediaInfo(title=meta.get("title") or "يوتيوب", duration=0,
+                             uploader=meta.get("author_name") or "",
+                             webpage_url=url, is_live=False, kind="video")
         raise DownloadError(_friendly(e)) from e
     if info.get("_type") == "playlist":
         entries = [e for e in (info.get("entries") or []) if e]
@@ -179,6 +187,20 @@ def _detect_kind(info: dict) -> str:
     if not has_video and has_audio:
         return "audio"
     return "video"
+
+
+def _oembed(url: str) -> Optional[dict]:
+    """YouTube metadata without touching the player API (works from blocked IPs)."""
+    try:
+        import json as _json
+        import urllib.parse
+        import urllib.request
+        u = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
+        req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return _json.loads(r.read().decode("utf-8", "ignore"))
+    except Exception:
+        return None
 
 
 def _friendly(err) -> str:
