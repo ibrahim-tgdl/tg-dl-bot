@@ -90,6 +90,26 @@ def _rate_ok(uid: int) -> bool:
     return True
 
 
+async def _download_with_retry(url: str, kind: str, tmp: str, on_progress=None):
+    """Try the download; if YouTube blocks the WARP IP, rotate it and retry."""
+    last = None
+    for attempt in range(3):
+        try:
+            return await asyncio.to_thread(
+                downloader.download, url, kind, tmp,
+                COOKIES_PATH if os.path.exists(COOKIES_PATH) else None, PROXY_URL, on_progress,
+            )
+        except downloader.DownloadError as e:
+            last = e
+            if "بوت" not in str(e) or attempt == 2:
+                raise
+            log.info("bot check hit, rotating WARP (attempt %s)", attempt + 1)
+            ok = await asyncio.to_thread(rotate_warp)
+            if not ok:
+                raise
+    raise last
+
+
 async def _run_download(chat_id: int, job: dict, kind: str, status: Message) -> None:
     tmp = os.path.join(WORK_ROOT, uuid.uuid4().hex[:10])
     prog = {"done": 0, "total": 0, "stage": "بنجهز التنزيل"}
@@ -113,10 +133,7 @@ async def _run_download(chat_id: int, job: dict, kind: str, status: Message) -> 
     task = asyncio.create_task(ticker())
     try:
         async with SEM:
-            result = await asyncio.to_thread(
-                downloader.download, job["url"], kind, tmp,
-                COOKIES_PATH if os.path.exists(COOKIES_PATH) else None, PROXY_URL, on_progress,
-            )
+            result = await _download_with_retry(job["url"], kind, tmp, on_progress)
         task.cancel()
         try:
             await status.edit_text("⬆️ بيرفع الملف…")
@@ -304,10 +321,7 @@ async def _selftest(request):
             return web.json_response({"stage": "probe", "error": str(e)[:300],
                                       "seconds": round(time.time() - t0, 1)})
         try:
-            job = await asyncio.to_thread(
-                downloader.download, url, kind, tmp,
-                COOKIES_PATH if os.path.exists(COOKIES_PATH) else None, PROXY_URL, None,
-            )
+            job = await _download_with_retry(url, kind, tmp)
         except Exception as e:
             return web.json_response({"stage": "download", "title": info.title,
                                       "error": str(e)[:300], "seconds": round(time.time() - t0, 1)})
@@ -355,6 +369,24 @@ def _ensure_warp_bins() -> bool:
     return os.path.exists(wgcf) and os.path.exists(wp)
 
 
+_WARP_TRIES = 0
+
+
+def _yt_ok() -> bool:
+    """Quick check that YouTube extraction works through the current egress."""
+    try:
+        import yt_dlp
+        opts = dict(downloader.BASE)
+        opts.update({"skip_download": True, "proxy": PROXY_URL, "quiet": True,
+                     "extractor_retries": 0, "retries": 0, "socket_timeout": 20})
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.extract_info("https://www.youtube.com/watch?v=jNQXAC9IVRw", download=False)
+        return True
+    except Exception as e:
+        log.info("youtube check failed: %s", str(e).split("\n")[0][:120])
+        return False
+
+
 def start_warp() -> str | None:
     """Bring up Cloudflare WARP as a local SOCKS5 proxy (free, no card)."""
     global PROXY_URL
@@ -391,9 +423,10 @@ def start_warp() -> str | None:
         log.warning("warp conf edit failed: %s", e)
         return PROXY_URL
     try:
-        subprocess.Popen([wp_bin, "-c", conf],
-                         stdout=open(os.path.join(WARP_DIR, "wireproxy.log"), "wb"),
-                         stderr=subprocess.STDOUT)
+        global _WARP_PROC
+        _WARP_PROC = subprocess.Popen([wp_bin, "-c", conf],
+                                      stdout=open(os.path.join(WARP_DIR, "wireproxy.log"), "wb"),
+                                      stderr=subprocess.STDOUT)
     except Exception as e:
         log.warning("wireproxy start failed: %s", e)
         return PROXY_URL
@@ -405,6 +438,12 @@ def start_warp() -> str | None:
         if b"ip=" in r.stdout:
             PROXY_URL = "socks5h://127.0.0.1:25344"
             log.info("WARP proxy up")
+            global _WARP_TRIES
+            if _WARP_TRIES < 3 and not _yt_ok():
+                _WARP_TRIES += 1
+                log.warning("WARP egress blocked by YouTube; rotating (%s)", _WARP_TRIES)
+                rotate_warp()
+                return PROXY_URL or None
         else:
             log.warning("WARP probe failed: %s", r.stdout[-200:])
     except Exception as e:
@@ -412,12 +451,39 @@ def start_warp() -> str | None:
     return PROXY_URL
 
 
+_WARP_PROC = None
+
+
+def rotate_warp() -> bool:
+    """Kill the current WARP tunnel and register a fresh one (new egress IP)."""
+    global PROXY_URL, _WARP_PROC
+    if not PROXY_URL:
+        return False
+    try:
+        if _WARP_PROC is not None:
+            _WARP_PROC.terminate()
+            try:
+                _WARP_PROC.wait(timeout=10)
+            except Exception:
+                _WARP_PROC.kill()
+        for f in ("wgcf-account.toml", "wgcf-profile.conf"):
+            try:
+                os.remove(os.path.join(WARP_DIR, f))
+            except OSError:
+                pass
+        PROXY_URL = None
+        return bool(start_warp())
+    except Exception as e:
+        log.warning("warp rotate failed: %s", e)
+        return False
+
+
 async def main():
-    start_warp()
-    log.info("proxy in use: %s", PROXY_URL)
+    log.info("starting; proxy=%s", PROXY_URL)
     if not BASE_URL:
         log.info("no WEBHOOK_BASE_URL -> long polling")
         await bot.delete_webhook(drop_pending_updates=True)
+        asyncio.create_task(asyncio.to_thread(start_warp))
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
         return
 
@@ -433,18 +499,29 @@ async def main():
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret).register(app, path=path)
     setup_application(app, dp, bot=bot)
 
-    await bot.set_webhook(
-        url=f"{BASE_URL}{path}",
-        secret_token=secret,
-        drop_pending_updates=True,
-        allowed_updates=["message", "callback_query"],
-    )
-    log.info("webhook set to %s%s", BASE_URL, path)
+    async def _set_webhook():
+        for attempt in range(6):
+            try:
+                await bot.set_webhook(
+                    url=f"{BASE_URL}{path}",
+                    secret_token=secret,
+                    drop_pending_updates=True,
+                    allowed_updates=["message", "callback_query"],
+                )
+                log.info("webhook set to %s%s", BASE_URL, path)
+                return True
+            except Exception as e:
+                log.warning("set_webhook attempt %s failed: %s", attempt + 1, e)
+                await asyncio.sleep(5 * (attempt + 1))
+        return False
+
+    asyncio.create_task(_set_webhook())
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
     log.info("listening on %s", PORT)
+    asyncio.create_task(asyncio.to_thread(start_warp))
     await asyncio.Event().wait()
 
 
